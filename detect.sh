@@ -9,8 +9,12 @@
 # to malicious sites. This script detects that class of attack and many other
 # common Linux persistence / compromise techniques.
 #
-# Usage:   sudo ./detect.sh [--quiet] [--no-color] [--json /path/out.json]
+# Usage:   sudo ./detect.sh [--quiet] [--no-color] [--json /path/out.json] [--fix]
 # Exit:    0 = clean, 1 = suspicious findings, 2 = high-severity findings
+#
+# --fix:   Quarantine & remove detected backdoor artifacts (LD_PRELOAD injectors,
+#          malicious unowned NSS-style libraries, /etc/ld.so.preload) after backing
+#          them up to /root/lid-quarantine-<timestamp>, then restart nginx.
 #
 # License: MIT
 # Repo:    https://github.com/<your-name>/linux-intrusion-detector
@@ -23,10 +27,12 @@ VERSION="1.0.0"
 QUIET=0
 NO_COLOR=0
 JSON_OUT=""
+FIX=0
 for arg in "$@"; do
   case "$arg" in
     --quiet)    QUIET=1 ;;
     --no-color) NO_COLOR=1 ;;
+    --fix)      FIX=1 ;;
     --json=*)   JSON_OUT="${arg#*=}" ;;
     --json)     shift; JSON_OUT="${1:-}" ;;
     -h|--help)
@@ -46,6 +52,9 @@ fi
 # ---------- counters / state ----------
 HIGH=0; WARN=0; OKC=0
 declare -a FINDINGS  # "SEV|CHECK|MESSAGE"
+declare -a FIX_PRELOAD_UNITS   # systemd drop-in files injecting LD_PRELOAD
+declare -a FIX_BAD_LIBS        # suspicious unowned NSS-style backdoor libraries
+FIX_LDSO_PRELOAD=0             # 1 if /etc/ld.so.preload should be cleared
 
 # ---------- output helpers ----------
 hdr()  { [ "$QUIET" -eq 1 ] && return; printf '\n%s== %s ==%s\n' "$C_CYA$C_BLD" "$1" "$C_RST"; }
@@ -70,6 +79,7 @@ check_ld_preload() {
   if [ -s /etc/ld.so.preload ]; then
     high "ld.so.preload" "/etc/ld.so.preload exists and is non-empty:"
     while IFS= read -r line; do [ -n "$line" ] && info "    -> $line"; done < /etc/ld.so.preload
+    FIX_LDSO_PRELOAD=1
   else
     ok "ld.so.preload" "No /etc/ld.so.preload (good)"
   fi
@@ -82,6 +92,7 @@ check_ld_preload() {
       local val; val=$(grep -hE 'LD_PRELOAD' "$f" 2>/dev/null | tr -d ' ')
       high "systemd-preload" "systemd unit sets LD_PRELOAD: $f"
       info "    -> $val"
+      FIX_PRELOAD_UNITS+=("$f")
     done <<< "$hits"
   else
     ok "systemd-preload" "No systemd unit injects LD_PRELOAD"
@@ -145,6 +156,7 @@ check_unowned_libs() {
           # heuristic: does it reference nginx/web internals or URLs?
           if strings -n 6 "$f" 2>/dev/null | grep -qiE 'ngx_http|http://|https://|location'; then
             high "nss-injector" "  ^ contains web/URL strings — likely a response-injection backdoor"
+            FIX_BAD_LIBS+=("$f")
           fi
           found=1
         else
@@ -325,6 +337,71 @@ check_recent_changes() {
 }
 
 # ============================================================
+#  REMEDIATION (--fix): backup, then remove the backdoor
+# ============================================================
+remediate() {
+  hdr "Remediation (--fix)"
+  set +u  # arrays may be empty; avoid nounset errors on older bash
+
+  if [ "$(id -u)" -ne 0 ]; then
+    high "fix-root" "--fix requires root. Re-run with sudo."
+    set -u; return
+  fi
+
+  local n_units=${#FIX_PRELOAD_UNITS[@]}
+  local n_libs=${#FIX_BAD_LIBS[@]}
+  local total=$(( n_units + n_libs + FIX_LDSO_PRELOAD ))
+  if [ "$total" -eq 0 ]; then
+    ok "fix" "Nothing to fix — no remediable backdoor artifacts found."
+    set -u; return
+  fi
+
+  local stamp; stamp=$(date +%Y%m%d-%H%M%S)
+  local bak="/root/lid-quarantine-$stamp"
+  mkdir -p "$bak" 2>/dev/null
+  info "Backing up removed artifacts to: $bak"
+
+  local touched_nginx=0
+
+  # 1) remove systemd LD_PRELOAD drop-ins
+  for f in "${FIX_PRELOAD_UNITS[@]:-}"; do
+    [ -z "$f" ] && continue
+    cp -a "$f" "$bak/" 2>/dev/null
+    rm -f "$f" 2>/dev/null && info "removed injector: $f"
+    # if the drop-in dir is now empty, drop it
+    rmdir "$(dirname "$f")" 2>/dev/null
+    case "$f" in *nginx*) touched_nginx=1 ;; esac
+  done
+
+  # 2) quarantine suspicious backdoor libraries
+  for f in "${FIX_BAD_LIBS[@]:-}"; do
+    [ -z "$f" ] && continue
+    sha256sum "$f" >> "$bak/HASHES.txt" 2>/dev/null
+    cp -a "$f" "$bak/" 2>/dev/null
+    rm -f "$f" 2>/dev/null && info "removed backdoor library: $f"
+  done
+
+  # 3) clear /etc/ld.so.preload
+  if [ "$FIX_LDSO_PRELOAD" -eq 1 ] && [ -f /etc/ld.so.preload ]; then
+    cp -a /etc/ld.so.preload "$bak/" 2>/dev/null
+    : > /etc/ld.so.preload && info "cleared /etc/ld.so.preload"
+  fi
+
+  # 4) reload systemd & restart nginx to unload the in-memory backdoor
+  command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null
+  if [ "$touched_nginx" -eq 1 ] || [ "${#FIX_BAD_LIBS[@]}" -gt 0 ]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active nginx >/dev/null 2>&1; then
+      systemctl restart nginx 2>/dev/null && info "restarted nginx (unloads injected library)"
+    fi
+  fi
+
+  ok "fix" "Remediation complete. Artifacts quarantined in $bak"
+  info "IMPORTANT: a root-level compromise may have other backdoors. Rotate all"
+  info "credentials and consider rebuilding from known-good media."
+  set -u
+}
+
+# ============================================================
 #  Summary + optional JSON
 # ============================================================
 write_json() {
@@ -371,6 +448,7 @@ main() {
   check_processes
   check_web_hijack
   check_recent_changes
+  [ "$FIX" -eq 1 ] && remediate
   write_json
   summary
   [ "$HIGH" -gt 0 ] && exit 2
