@@ -1,0 +1,9 @@
+# Force LF line endings for shell scripts so they run correctly on Linux.
+*.sh text eol=lf
+detect.sh text eol=lf
+notify.sh text eol=lf
+
+# Normalize text files
+*.md text
+LICENSE text
+.gitignore text

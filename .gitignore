@@ -1,0 +1,15 @@
+# local reports / output
+*.json
+lid-report*
+*.log
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# tooling
+.omc/
